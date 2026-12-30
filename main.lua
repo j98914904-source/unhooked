@@ -1,4 +1,5 @@
 --!nonstrict
+-- Сервисы
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
@@ -8,7 +9,37 @@ local Workspace = game:GetService("Workspace")
 local LocalPlayer = Players.LocalPlayer
 local Camera = Workspace.CurrentCamera
 
+-- ==========================================
+-- 0. ВСТРОЕННЫЙ МОДУЛЬ РУК И НОЖЕЙ
+-- Обёрнут в функцию: своя область видимости, без require
+-- и без риска упереться в лимит 200 локальных переменных.
+-- ==========================================
 local KnifeViewmodel = (function()
+	--[[
+		KnifeViewmodel (встроенный модуль, только клиент)
+
+		Процедурная модель рук и ножей от первого лица.
+
+		Руки живут не в Workspace, а в полноэкранном ViewportFrame со своей неподвижной
+		камерой. Они не летят по карте вместе с игроком, поэтому не могут отстать
+		от камеры на кадр и мерцать на скорости. Сквозь стены они тоже не проходят.
+
+		Пространство вида: +X вправо, +Y вверх, -Z вперёд от камеры.
+		Пространство ножа: +Y вдоль клинка, X по толщине, -Z в сторону режущей кромки.
+		Пространство кисти: начало координат в центре кулака, рукоять идёт вдоль Y,
+		ладонь с внешней стороны (+X у правой руки), запястье в сторону +Z.
+		Левая рука строится тем же кодом и зеркалится по X.
+
+		API:
+			KnifeViewmodel.Create()
+			KnifeViewmodel.Destroy()
+			KnifeViewmodel.SetKnife(name)
+			KnifeViewmodel.SetSkinColor(color3)
+			KnifeViewmodel.Inspect()
+			KnifeViewmodel.Slash()
+			KnifeViewmodel.SetView(fieldOfView, visible)
+			KnifeViewmodel.Update(dt, viewOffset, moveSpeed, mouseDelta, airborne)
+	]]
 
 	local KnifeViewmodel = {}
 
@@ -22,31 +53,54 @@ local KnifeViewmodel = (function()
 	local cos = math.cos
 	local clamp = math.clamp
 
+	--------------------------------------------------------------------------------
+	-- НАСТРОЙКИ
+	--------------------------------------------------------------------------------
+
 	local DEFAULT_KNIFE = "Butterfly"
 	local DEFAULT_SKIN = Color3.fromRGB(0, 225, 255)
 
-	local ACTION_BLEND = 0.12
-	local EQUIP_TIME = 0.45
-	local SLASH_CHAIN = 0.6
+	local ACTION_BLEND = 0.12 -- сек, плавный вход в новое действие из любой позы
+	local EQUIP_TIME = 0.45 -- сек, доставание ножа после SetKnife / Create
+	local SLASH_CHAIN = 0.6 -- доля удара, после которой можно начать следующий
 
-	local SWAY_POSITION = 0.0032
-	local SWAY_ROTATION = 0.22
-	local SWAY_LIMIT = 45
-	local SWAY_FREQUENCY = 2.6
+	local SWAY_POSITION = 0.0032 -- смещение рук на пиксель движения мыши
+	local SWAY_ROTATION = 0.22 -- градусов на пиксель
+	local SWAY_LIMIT = 45 -- максимум учитываемых пикселей за кадр (при 60 FPS)
+	local SWAY_FREQUENCY = 2.6 -- Гц, скорость возврата пружины
 
-	local WALK_SPEED = 16
+	local GROUND_DELAY = 0.12 -- сек на земле, после которых снова включается покачивание шага
+	local WALK_SPEED = 16 -- скорость, при которой покачивание равно 100%
+
+	local GUI_NAME = "KnifeViewmodelGui"
+	-- Свет на руках и ноже (во ViewportFrame он свой, не от карты)
+	local VIEW_AMBIENT = Color3.fromRGB(178, 180, 184)
+	local VIEW_LIGHT = Color3.fromRGB(105, 103, 99) -- ярче = больше бликов на перчатках
+	local VIEW_LIGHT_DIRECTION = V3(0.4, -0.7, -0.6)
+
+	-- Насколько приглушить цвет неона: 0 = чистый кислотный, 1 = серый
+	local NEON_MUTE = 0.5
+	local NEON_MUTE_COLOR = Color3.fromRGB(62, 68, 76)
+
+	local TRAIL_LIFETIME = 0.17 -- сек, длина следа за клинком
+	local TRAIL_SEGMENTS = 12
 
 	local RIGHT_ELBOW = V3(1.05, -1.45, 0.35)
 	local LEFT_ELBOW = V3(-1.05, -1.5, 0.35)
 
+	--------------------------------------------------------------------------------
+	-- МАТЕРИАЛЫ
+	--------------------------------------------------------------------------------
+
+	-- Перчатки и рукава гладкие: ткань (Fabric) во ViewportFrame выглядит грязными пятнами
 	local STYLE = {
-		Glove = { Color = Color3.fromRGB(43, 46, 51), Material = Enum.Material.Fabric },
-		GloveDark = { Color = Color3.fromRGB(27, 29, 33), Material = Enum.Material.Fabric },
-		Pad = { Color = Color3.fromRGB(70, 75, 82), Material = Enum.Material.SmoothPlastic },
-		PadDark = { Color = Color3.fromRGB(20, 21, 24), Material = Enum.Material.SmoothPlastic },
-		Strap = { Color = Color3.fromRGB(16, 17, 19), Material = Enum.Material.Fabric },
-		Sleeve = { Color = Color3.fromRGB(74, 80, 66), Material = Enum.Material.Fabric },
-		SleeveFold = { Color = Color3.fromRGB(58, 63, 52), Material = Enum.Material.Fabric },
+		Glove = { Color = Color3.fromRGB(50, 51, 53), Material = Enum.Material.SmoothPlastic },
+		GloveDark = { Color = Color3.fromRGB(36, 37, 39), Material = Enum.Material.SmoothPlastic },
+		Pad = { Color = Color3.fromRGB(66, 68, 71), Material = Enum.Material.SmoothPlastic },
+		PadDark = { Color = Color3.fromRGB(27, 28, 30), Material = Enum.Material.SmoothPlastic },
+		Strap = { Color = Color3.fromRGB(24, 24, 26), Material = Enum.Material.SmoothPlastic },
+		Sleeve = { Color = Color3.fromRGB(74, 74, 66), Material = Enum.Material.SmoothPlastic },
+		SleeveFold = { Color = Color3.fromRGB(60, 60, 54), Material = Enum.Material.SmoothPlastic },
 
 		Steel = { Color = Color3.fromRGB(150, 156, 165), Material = Enum.Material.Metal, Reflectance = 0.12 },
 		SteelBright = { Color = Color3.fromRGB(214, 220, 228), Material = Enum.Material.Metal, Reflectance = 0.22 },
@@ -59,22 +113,26 @@ local KnifeViewmodel = (function()
 		Neon = { Color = DEFAULT_SKIN, Material = Enum.Material.Neon, Neon = true },
 	}
 
+	--------------------------------------------------------------------------------
+	-- СГЛАЖИВАНИЕ
+	--------------------------------------------------------------------------------
+
 	local Ease = {}
 
 	function Ease.Linear(t)
 		return t
 	end
 
-	function Ease.In(t)
+	function Ease.In(t) -- кубический разгон
 		return t * t * t
 	end
 
-	function Ease.Out(t)
+	function Ease.Out(t) -- кубическое торможение
 		local i = 1 - t
 		return 1 - i * i * i
 	end
 
-	function Ease.InOut(t)
+	function Ease.InOut(t) -- кубический разгон и торможение
 		if t < 0.5 then
 			return 4 * t * t * t
 		end
@@ -82,15 +140,15 @@ local KnifeViewmodel = (function()
 		return 1 - i * i * i / 2
 	end
 
-	function Ease.Rise(t)
+	function Ease.Rise(t) -- баллистический подъём (g = const)
 		return 1 - (1 - t) * (1 - t)
 	end
 
-	function Ease.Fall(t)
+	function Ease.Fall(t) -- баллистическое падение (g = const)
 		return t * t
 	end
 
-	function Ease.Step(t)
+	function Ease.Step(t) -- мгновенная смена в конце отрезка
 		return if t >= 1 then 1 else 0
 	end
 
@@ -98,6 +156,7 @@ local KnifeViewmodel = (function()
 		return a + (b - a) * t
 	end
 
+	-- Критически демпфированная пружина, точное решение: не зависит от FPS.
 	local function springStep(position, velocity, target, frequency, dt)
 		local f = frequency * 2 * math.pi
 		local offset = position - target
@@ -106,6 +165,12 @@ local KnifeViewmodel = (function()
 		local newVelocity = (velocity * (1 - f * dt) - offset * (f * f * dt)) * decay
 		return newPosition, newVelocity
 	end
+
+	--------------------------------------------------------------------------------
+	-- СБОРКА ДЕТАЛЕЙ
+	-- joint = { cf = CFrame } : подвижный узел, к которому привязаны детали.
+	-- rig   = набор деталей, их узлов и постоянных смещений.
+	--------------------------------------------------------------------------------
 
 	local function newJoint()
 		return { cf = IDENTITY }
@@ -125,6 +190,7 @@ local KnifeViewmodel = (function()
 		}
 	end
 
+	-- Отражение CFrame относительно плоскости YZ.
 	local function mirrorCFrame(cf)
 		local x, y, z, r00, r01, r02, r10, r11, r12, r20, r21, r22 = cf:GetComponents()
 		return CFrame.new(-x, y, z, r00, -r01, -r02, -r10, r11, r12, -r20, r21, r22)
@@ -166,21 +232,25 @@ local KnifeViewmodel = (function()
 		return register(rig, joint, part, V3(diameter, diameter, diameter), CF(position), style)
 	end
 
+	-- Цилиндр в Roblox лежит вдоль локальной оси X.
 	local function addCylinder(rig, joint, length, diameter, offset, style)
 		local part = Instance.new("Part")
 		part.Shape = Enum.PartType.Cylinder
 		return register(rig, joint, part, V3(length, diameter, diameter), offset, style)
 	end
 
+	-- Цилиндр вдоль оси Z узла (фаланги, предплечья).
 	local ALONG_Z = CFrame.Angles(0, rad(90), 0)
 	local function addTube(rig, joint, length, diameter, center, style)
 		return addCylinder(rig, joint, length, diameter, CF(center) * ALONG_Z, style)
 	end
 
+	-- Точка профиля ножа: X = в сторону кромки, Y = вдоль клинка.
 	local function profile(point)
 		return V3(0, point.Y, -point.X)
 	end
 
+	-- Произвольный треугольник в плоскости клинка из двух WedgePart.
 	local function addTriangle(rig, joint, p1, p2, p3, thickness, style)
 		local a, b, c = profile(p1), profile(p2), profile(p3)
 		local ab, ac, bc = b - a, c - a, c - b
@@ -213,6 +283,7 @@ local KnifeViewmodel = (function()
 		end
 	end
 
+	-- Полоса между двумя ломаными: клинок любой формы.
 	local function addStrip(rig, joint, sideA, sideB, thickness, style)
 		for i = 1, #sideA - 1 do
 			addTriangle(rig, joint, sideA[i], sideA[i + 1], sideB[i], thickness, style)
@@ -220,6 +291,7 @@ local KnifeViewmodel = (function()
 		end
 	end
 
+	-- Ломаная линия заданной ширины: гравировка, кромка, долы.
 	local function addLine(rig, joint, points, width, thickness, style)
 		for i = 1, #points - 1 do
 			local a, b = profile(points[i]), profile(points[i + 1])
@@ -231,6 +303,7 @@ local KnifeViewmodel = (function()
 		end
 	end
 
+	-- Зубья вдоль отрезка a -> b, вершинами в сторону direction.
 	local function addTeeth(rig, joint, a, b, count, height, direction, lean, thickness, style)
 		local step = (b - a) / count
 		for i = 0, count - 1 do
@@ -241,6 +314,7 @@ local KnifeViewmodel = (function()
 		end
 	end
 
+	-- Кольцо в плоскости YZ центра (ось кольца = X).
 	local function addRing(rig, joint, center, radius, band, thickness, segments, style)
 		local length = 2 * (radius + band / 2) * math.tan(math.pi / segments) * 1.02
 		for i = 1, segments do
@@ -258,48 +332,123 @@ local KnifeViewmodel = (function()
 		return result
 	end
 
+	-- След за клинком. ViewportFrame не рисует Trail, поэтому лента собирается
+	-- из тонких неоновых клиньев: по два треугольника на отрезок.
 	local function addTrail(rig, joint, fromPoint, toPoint)
-		local carrier = addBlock(rig, joint, V3(0.02, 0.02, 0.02), IDENTITY,
-			{ Color = DEFAULT_SKIN, Material = Enum.Material.SmoothPlastic, Transparency = 1 })
-		carrier.Name = "TrailCarrier"
-
-		local a0 = Instance.new("Attachment")
-		a0.Name = "TrailBase"
-		a0.Position = profile(fromPoint)
-		a0.Parent = carrier
-
-		local a1 = Instance.new("Attachment")
-		a1.Name = "TrailTip"
-		a1.Position = profile(toPoint)
-		a1.Parent = carrier
-
-		local trail = Instance.new("Trail")
-		trail.Name = "SlashTrail"
-		trail.Attachment0 = a0
-		trail.Attachment1 = a1
-		trail.Enabled = false
-		trail.FaceCamera = false
-		trail.Lifetime = 0.17
-		trail.MinLength = 0.01
-		trail.LightEmission = 1
-		trail.LightInfluence = 0
-		trail.Transparency = NumberSequence.new({
-			NumberSequenceKeypoint.new(0, 0.2),
-			NumberSequenceKeypoint.new(0.45, 0.55),
-			NumberSequenceKeypoint.new(1, 1),
-		})
-		trail.WidthScale = NumberSequence.new({
-			NumberSequenceKeypoint.new(0, 1),
-			NumberSequenceKeypoint.new(1, 0.55),
-		})
-		trail.Parent = carrier
-		rig.trail = trail
+		local wedges = {}
+		for i = 1, TRAIL_SEGMENTS * 4 do
+			local wedge = Instance.new("WedgePart")
+			wedge.Name = "SlashTrail"
+			wedge.Anchored = true
+			wedge.CanCollide = false
+			wedge.CanQuery = false
+			wedge.CanTouch = false
+			wedge.CastShadow = false
+			wedge.Material = Enum.Material.Neon
+			wedge.Color = DEFAULT_SKIN
+			wedge.Transparency = 1
+			wedge.Size = V3(0.05, 0.05, 0.05)
+			wedge.Parent = rig.model
+			wedges[i] = wedge
+		end
+		rig.trail = {
+			joint = joint,
+			base = profile(fromPoint),
+			tip = profile(toPoint),
+			wedges = wedges,
+			samples = {},
+			shown = 0,
+			enabled = false,
+		}
 	end
+
+	local function placeWedge(wedge, height, depth, position, right, up, back, transparency)
+		if height < 0.002 or depth < 0.002 then
+			wedge.Transparency = 1
+			return
+		end
+		wedge.Size = V3(0.003, height, depth)
+		wedge.CFrame = CFrame.fromMatrix(position, right, up, back)
+		wedge.Transparency = transparency
+	end
+
+	local function placeTriangle(wedge1, wedge2, a, b, c, transparency)
+		local ab, ac, bc = b - a, c - a, c - b
+		local abd, acd, bcd = ab:Dot(ab), ac:Dot(ac), bc:Dot(bc)
+		if abd > acd and abd > bcd then
+			c, a = a, c
+		elseif acd > bcd and acd > abd then
+			a, b = b, a
+		end
+		ab, ac, bc = b - a, c - a, c - b
+		local normal = ac:Cross(ab)
+		if normal.Magnitude < 1e-5 then
+			wedge1.Transparency = 1
+			wedge2.Transparency = 1
+			return
+		end
+		local right = normal.Unit
+		local up = bc:Cross(right).Unit
+		local back = bc.Unit
+		local height = math.abs(ab:Dot(up))
+		placeWedge(wedge1, height, math.abs(ab:Dot(back)), (a + b) / 2, right, up, back, transparency)
+		placeWedge(wedge2, height, math.abs(ac:Dot(back)), (a + c) / 2, -right, up, -back, transparency)
+	end
+
+	local function clearTrail(trail)
+		trail.enabled = false
+		table.clear(trail.samples)
+		for _, wedge in ipairs(trail.wedges) do
+			wedge.Transparency = 1
+		end
+		trail.shown = 0
+	end
+
+	local function updateTrail(trail, dt)
+		local samples = trail.samples
+		for i = #samples, 1, -1 do
+			samples[i].age += dt
+			if samples[i].age > TRAIL_LIFETIME then
+				table.remove(samples, i)
+			end
+		end
+		if trail.enabled then
+			local cf = trail.joint.cf
+			local head = { age = 0, base = cf * trail.base, tip = cf * trail.tip }
+			-- Последняя точка едет за клинком, новая добавляется не чаще 1/60 с
+			if #samples >= 2 and samples[#samples - 1].age < 1 / 61 then
+				samples[#samples] = head
+			else
+				table.insert(samples, head)
+				if #samples > TRAIL_SEGMENTS + 1 then
+					table.remove(samples, 1)
+				end
+			end
+		end
+
+		local used = math.max(#samples - 1, 0)
+		for i = 1, used do
+			local old, new = samples[i], samples[i + 1]
+			local transparency = lerpValue(0.6, 1, clamp(old.age / TRAIL_LIFETIME, 0, 1))
+			local k = (i - 1) * 4
+			placeTriangle(trail.wedges[k + 1], trail.wedges[k + 2], old.base, old.tip, new.base, transparency)
+			placeTriangle(trail.wedges[k + 3], trail.wedges[k + 4], new.base, new.tip, old.tip, transparency)
+		end
+		for i = used * 4 + 1, trail.shown * 4 do
+			trail.wedges[i].Transparency = 1
+		end
+		trail.shown = used
+	end
+
+	--------------------------------------------------------------------------------
+	-- РУКИ
+	--------------------------------------------------------------------------------
 
 	local PHALANX = { 0.25, 0.15, 0.1 }
 	local FINGER_CLOSED = { rad(88), rad(88), rad(34) }
 	local FINGER_OPEN = { rad(10), rad(14), rad(10) }
 
+	-- y = положение пальца на ладони, splay = разведение в раскрытой кисти.
 	local FINGERS = {
 		{ y = 0.15, scale = 0.97, width = 0.092, splay = rad(7) },
 		{ y = 0.05, scale = 1.00, width = 0.096, splay = rad(2) },
@@ -332,21 +481,26 @@ local KnifeViewmodel = (function()
 		}
 		local palm = hand.palm
 
+		-- Ладонь
 		addBlock(rig, palm, V3(0.1, 0.37, 0.33), CF(0.13, 0, 0.03), STYLE.Glove)
 		addCylinder(rig, palm, 0.33, 0.1, CF(0.13, 0.185, 0.03) * ALONG_Z, STYLE.Glove)
 		addCylinder(rig, palm, 0.33, 0.1, CF(0.13, -0.185, 0.03) * ALONG_Z, STYLE.Glove)
 		addBlock(rig, palm, V3(0.02, 0.3, 0.24), CF(0.077, -0.01, 0.03), STYLE.GloveDark)
 		addBall(rig, palm, 0.17, V3(0.09, 0.11, 0.15), STYLE.Glove)
 
+		-- Тыльная сторона: пластина, рёбра, швы
 		addBlock(rig, palm, V3(0.03, 0.27, 0.19), CF(0.19, 0, 0.05), STYLE.Pad)
 		addBlock(rig, palm, V3(0.034, 0.2, 0.03), CF(0.193, 0, 0.0), STYLE.PadDark)
 		addBlock(rig, palm, V3(0.034, 0.2, 0.03), CF(0.193, 0, 0.055), STYLE.PadDark)
 		addBlock(rig, palm, V3(0.034, 0.2, 0.03), CF(0.193, 0, 0.11), STYLE.PadDark)
 
+		-- Планка над костяшками
 		addBlock(rig, palm, V3(0.05, 0.4, 0.055), CF(0.185, 0, -0.1) * CFrame.Angles(0, rad(24), 0), STYLE.PadDark)
 
+		-- Запястье и ремешок
 		addBall(rig, palm, 0.24, WRIST, STYLE.GloveDark)
 
+		-- Пальцы
 		for i, info in ipairs(FINGERS) do
 			local joints = { newJoint(), newJoint(), newJoint() }
 			hand.fingers[i] = joints
@@ -371,6 +525,7 @@ local KnifeViewmodel = (function()
 			addBall(rig, joints[3], width * 0.88, V3(0, 0, -PHALANX[3] * info.scale), STYLE.GloveDark)
 		end
 
+		-- Большой палец
 		addBall(rig, hand.thumb[1], 0.125, ZERO, STYLE.Glove)
 		addTube(rig, hand.thumb[1], THUMB_LENGTH[1], 0.11, V3(0, 0, -THUMB_LENGTH[1] / 2), STYLE.Glove)
 		addBall(rig, hand.thumb[2], 0.108, ZERO, STYLE.GloveDark)
@@ -378,6 +533,7 @@ local KnifeViewmodel = (function()
 		addBall(rig, hand.thumb[2], 0.098, V3(0, 0, -THUMB_LENGTH[2]), STYLE.GloveDark)
 		addBlock(rig, hand.thumb[2], V3(0.07, 0.022, 0.09), CF(0, 0.044, -0.07), STYLE.Pad)
 
+		-- Предплечье: узел в запястье, -Z смотрит на локоть
 		local arm = hand.arm
 		addTube(rig, arm, 0.2, 0.25, V3(0, 0, -0.08), STYLE.Glove)
 		addTube(rig, arm, 0.07, 0.272, V3(0, 0, -0.09), STYLE.Strap)
@@ -395,6 +551,7 @@ local KnifeViewmodel = (function()
 		return hand
 	end
 
+	-- curls = { указательный, средний, безымянный, мизинец }, 0 = раскрыт, 1 = сжат.
 	local function solveHand(hand, root, handCFrame, curls, thumbCurl, elbow)
 		local palmWorld = root * handCFrame
 		hand.palm.cf = palmWorld
@@ -426,36 +583,49 @@ local KnifeViewmodel = (function()
 		thumbChain = thumbChain * CF(0, 0, -THUMB_LENGTH[1]) * THUMB_OPEN[2]:Lerp(THUMB_CLOSED[2], thumbCurl)
 		place(hand.thumb[2], thumbChain)
 
+		-- Предплечье всегда тянется к локтю за кадром, как при IK.
 		local wristLocal = if hand.mirrored then V3(-WRIST.X, WRIST.Y, WRIST.Z) else WRIST
 		local wristView = handCFrame * wristLocal
 		hand.arm.cf = root * CFrame.lookAt(wristView, elbow)
 	end
 
+	--------------------------------------------------------------------------------
+	-- НОЖИ
+	-- build(rig) возвращает solve(gripCFrame, pose), который расставляет узлы.
+	--------------------------------------------------------------------------------
+
 	local Builders = {}
 
-	local BALISONG_PIVOT_Y = 0.36
-	local BALISONG_PIVOT_Z = 0.046
+	-- BUTTERFLY -------------------------------------------------------------------
+
+	local BALISONG_PIVOT_Y = 0.36 -- высота шарниров над центром хвата
+	local BALISONG_PIVOT_Z = 0.046 -- расстояние шарнира от оси клинка
 
 	local function buildBalisongHandle(rig, joint, outward, hasLatch)
+		-- Начало координат в шарнире, рукоять идёт вниз по -Y.
 		local top, bottom = 0.035, -0.76
 		local length = top - bottom
 		local middle = (top + bottom) / 2
 
 		for _, side in ipairs({ -1, 1 }) do
 			local x = side * 0.037
+			-- Две продольные балки и перемычки: между ними сквозные окна
 			addBlock(rig, joint, V3(0.02, length, 0.02), CF(x, middle, 0.032), STYLE.Frame)
 			addBlock(rig, joint, V3(0.02, length, 0.02), CF(x, middle, -0.032), STYLE.Frame)
 			for i = 0, 6 do
 				local y = top - 0.03 - i * (length - 0.06) / 6
 				addBlock(rig, joint, V3(0.021, 0.034, 0.05), CF(x, y, 0), STYLE.Frame)
 			end
+			-- Неоновая вставка вдоль внешней балки
 			addBlock(rig, joint, V3(0.006, length * 0.72, 0.007),
 				CF(side * 0.0485, middle, outward * 0.032), STYLE.Neon)
+			-- Винты шарнира и хвостовика
 			addCylinder(rig, joint, 0.014, 0.05, CF(side * 0.051, 0, 0), STYLE.Screw)
 			addCylinder(rig, joint, 0.018, 0.022, CF(side * 0.052, 0, 0), STYLE.BlackSteel)
 			addCylinder(rig, joint, 0.012, 0.03, CF(side * 0.05, bottom + 0.035, 0), STYLE.Screw)
 		end
 
+		-- Проставка в торце, не мешает клинку сложиться
 		addBlock(rig, joint, V3(0.056, 0.035, 0.07), CF(0, bottom + 0.012, outward * 0.006), STYLE.SteelDark)
 
 		if hasLatch then
@@ -470,43 +640,47 @@ local KnifeViewmodel = (function()
 		buildBalisongHandle(rig, safe, 1, false)
 		buildBalisongHandle(rig, bite, -1, true)
 
+		-- Клинок: начало координат между шарнирами
 		local spine = { V2(-0.05, 0.05), V2(-0.062, 0.11), V2(-0.062, 0.42), V2(-0.036, 0.57), V2(0.006, 0.715) }
 		local edge = { V2(0.05, 0.05), V2(0.066, 0.11), V2(0.066, 0.42), V2(0.054, 0.57), V2(0.008, 0.72) }
 		local grind = lerpPoints(spine, edge, 0.6)
 		addStrip(rig, blade, spine, grind, 0.032, STYLE.Steel)
 		addStrip(rig, blade, grind, edge, 0.017, STYLE.SteelBright)
-		addLine(rig, blade, { grind[2], grind[3], grind[4] }, 0.006, 0.035, STYLE.SteelDark)
+		addLine(rig, blade, { grind[2], grind[3], grind[4] }, 0.006, 0.038, STYLE.SteelDark)
 
+		-- Хвостовик с шарнирами
 		addBlock(rig, blade, V3(0.034, 0.1, 0.13), CF(0, 0.015, 0), STYLE.SteelDark)
 		addCylinder(rig, blade, 0.05, 0.03, CF(0, -0.05, 0.02), STYLE.Screw)
 
-		addLine(rig, blade, { V2(-0.022, 0.13), V2(-0.022, 0.48), V2(-0.006, 0.57) }, 0.007, 0.037, STYLE.Neon)
-		for i = 0, 3 do
-			local y = 0.15 + i * 0.085
-			addLine(rig, blade, { V2(-0.048, y), V2(-0.022, y + 0.03), V2(-0.046, y + 0.06) }, 0.006, 0.037, STYLE.Neon)
-			addLine(rig, blade, { V2(-0.022, y + 0.045), V2(0.004, y + 0.07) }, 0.006, 0.037, STYLE.Neon)
-		end
+		-- Гравировка: одна тонкая осевая линия (выступает с обеих сторон)
+		addLine(rig, blade, { V2(-0.022, 0.13), V2(-0.022, 0.48), V2(-0.006, 0.57) }, 0.007, 0.044, STYLE.Neon)
 
 		addTrail(rig, blade, V2(0.05, 0.12), V2(0.008, 0.715))
 
 		return function(grip, pose)
+			-- В руке остаётся safe, клинок вращается на нём, bite вращается на клинке.
 			safe.cf = grip * CF(0, BALISONG_PIVOT_Y, BALISONG_PIVOT_Z)
 			blade.cf = safe.cf * CFrame.Angles(rad(pose.blade), 0, 0) * CF(0, 0, -BALISONG_PIVOT_Z)
 			bite.cf = blade.cf * CF(0, 0, -BALISONG_PIVOT_Z) * CFrame.Angles(rad(pose.bite), 0, 0)
 		end
 	end
 
-	function Builders.Karambit(rig)
-		local body = newJoint()
+	-- KARAMBIT --------------------------------------------------------------------
 
+	function Builders.Karambit(rig)
+		local body = newJoint() -- начало координат в центре кольца
+
+		-- Кольцо под указательный палец
 		addRing(rig, body, IDENTITY, 0.086, 0.034, 0.056, 18, STYLE.SteelDark)
 		addRing(rig, body, IDENTITY, 0.1, 0.008, 0.06, 18, STYLE.Neon)
 
+		-- Рукоять: стальной каркас и накладки
 		local backLine = { V2(-0.075, -0.065), V2(-0.175, -0.17), V2(-0.22, -0.31), V2(-0.232, -0.45), V2(-0.225, -0.56) }
 		local frontLine = { V2(0.0, -0.09), V2(-0.055, -0.19), V2(-0.088, -0.31), V2(-0.088, -0.43), V2(-0.065, -0.56) }
 		addStrip(rig, body, backLine, frontLine, 0.05, STYLE.SteelDark)
 		addStrip(rig, body, lerpPoints(backLine, frontLine, 0.12), lerpPoints(backLine, frontLine, 0.88), 0.1, STYLE.Grip)
 
+		-- Рифление накладок и винты
 		for i = 0, 5 do
 			local t = i / 5
 			local y = -0.2 - t * 0.29
@@ -516,16 +690,19 @@ local KnifeViewmodel = (function()
 		addCylinder(rig, body, 0.112, 0.034, CF(0, -0.145, 0.095), STYLE.Screw)
 		addCylinder(rig, body, 0.112, 0.034, CF(0, -0.53, 0.148), STYLE.Screw)
 
+		-- Изогнутый клинок
 		local spine = { V2(-0.225, -0.56), V2(-0.232, -0.68), V2(-0.196, -0.82), V2(-0.115, -0.95), V2(0.0, -1.045), V2(0.115, -1.095), V2(0.235, -1.1) }
 		local edge = { V2(-0.065, -0.56), V2(-0.062, -0.66), V2(-0.028, -0.76), V2(0.03, -0.85), V2(0.1, -0.93), V2(0.165, -1.01), V2(0.238, -1.098) }
 		local grind = lerpPoints(spine, edge, 0.58)
 		addStrip(rig, body, spine, grind, 0.04, STYLE.BlackSteel)
 		addStrip(rig, body, grind, edge, 0.02, STYLE.SteelBright)
-		addLine(rig, body, grind, 0.007, 0.043, STYLE.Steel)
+		addLine(rig, body, grind, 0.007, 0.046, STYLE.Steel)
 
+		-- Светящаяся кромка и гравировка
 		addLine(rig, body, edge, 0.013, 0.023, STYLE.Neon)
-		addLine(rig, body, { V2(-0.18, -0.62), V2(-0.18, -0.7), V2(-0.148, -0.81), V2(-0.085, -0.91) }, 0.009, 0.045, STYLE.Neon)
+		addLine(rig, body, { V2(-0.18, -0.62), V2(-0.18, -0.7), V2(-0.148, -0.81), V2(-0.085, -0.91) }, 0.009, 0.052, STYLE.Neon)
 
+		-- Зазубрины на обухе
 		addTeeth(rig, body, V2(-0.226, -0.57), V2(-0.232, -0.68), 4, 0.026, V2(-1, 0), 0.75, 0.036, STYLE.SteelDark)
 		addTeeth(rig, body, V2(-0.232, -0.68), V2(-0.196, -0.82), 5, 0.026, V2(-0.97, -0.25), 0.75, 0.036, STYLE.SteelDark)
 
@@ -536,9 +713,12 @@ local KnifeViewmodel = (function()
 		end
 	end
 
-	function Builders.M9Bayonet(rig)
-		local body = newJoint()
+	-- M9 BAYONET ------------------------------------------------------------------
 
+	function Builders.M9Bayonet(rig)
+		local body = newJoint() -- начало координат в центре рукояти
+
+		-- Рифлёная рукоять
 		addBlock(rig, body, V3(0.1, 0.5, 0.135), CF(0, 0, 0), STYLE.Grip)
 		addBlock(rig, body, V3(0.12, 0.5, 0.085), CF(0, 0, 0), STYLE.Grip)
 		for i = 0, 10 do
@@ -547,17 +727,20 @@ local KnifeViewmodel = (function()
 		end
 		addBlock(rig, body, V3(0.134, 0.34, 0.012), CF(0, 0, 0), STYLE.Neon)
 
+		-- Навершие с защёлкой
 		addBlock(rig, body, V3(0.12, 0.075, 0.165), CF(0, -0.285, 0), STYLE.BlackSteel)
 		addBlock(rig, body, V3(0.09, 0.03, 0.12), CF(0, -0.335, 0), STYLE.SteelDark)
 		addCylinder(rig, body, 0.136, 0.05, CF(0, -0.285, 0.02), STYLE.Screw)
 		addBlock(rig, body, V3(0.07, 0.05, 0.03), CF(0, -0.28, 0.09), STYLE.SteelDark)
 
+		-- Гарда, кольцо под ствол и передний упор
 		addBlock(rig, body, V3(0.12, 0.045, 0.24), CF(0, 0.275, 0), STYLE.BlackSteel)
 		addBlock(rig, body, V3(0.09, 0.03, 0.2), CF(0, 0.308, 0), STYLE.SteelDark)
 		addRing(rig, body, CF(0, 0.275, 0.18) * CFrame.Angles(0, 0, rad(90)), 0.062, 0.026, 0.045, 14, STYLE.BlackSteel)
 		addBlock(rig, body, V3(0.1, 0.04, 0.09), CF(0, 0.29, -0.145) * CFrame.Angles(rad(-22), 0, 0), STYLE.BlackSteel)
 		addCylinder(rig, body, 0.126, 0.03, CF(0, 0.275, -0.07), STYLE.Screw)
 
+		-- Массивный клинок с «щучьим» скосом
 		local spine = { V2(-0.088, 0.32), V2(-0.088, 0.62), V2(-0.088, 0.9), V2(-0.052, 0.98), V2(-0.014, 1.08), V2(0.026, 1.23) }
 		local edge = { V2(0.078, 0.32), V2(0.094, 0.62), V2(0.096, 0.9), V2(0.09, 0.99), V2(0.07, 1.1), V2(0.03, 1.232) }
 		local grind = lerpPoints(spine, edge, 0.58)
@@ -566,12 +749,15 @@ local KnifeViewmodel = (function()
 		addLine(rig, body, grind, 0.008, 0.053, STYLE.Steel)
 		addLine(rig, body, { V2(-0.082, 0.9), V2(-0.047, 0.98), V2(-0.01, 1.08), V2(0.024, 1.2) }, 0.012, 0.03, STYLE.Steel)
 
+		-- Дол с неоновой полосой
 		addLine(rig, body, { V2(-0.034, 0.36), V2(-0.034, 0.82) }, 0.036, 0.053, STYLE.BlackSteel)
 		addLine(rig, body, { V2(-0.034, 0.38), V2(-0.034, 0.8) }, 0.012, 0.057, STYLE.Neon)
 
+		-- Отверстие кусачек у острия
 		addCylinder(rig, body, 0.054, 0.042, CF(0, 0.94, 0.012), STYLE.BlackSteel)
 		addCylinder(rig, body, 0.057, 0.018, CF(0, 0.94, 0.012), STYLE.Neon)
 
+		-- Пила на обухе
 		addTeeth(rig, body, V2(-0.086, 0.4), V2(-0.086, 0.87), 13, 0.03, V2(-1, 0), 0.25, 0.042, STYLE.Steel)
 
 		addTrail(rig, body, V2(0.08, 0.42), V2(0.03, 1.23))
@@ -581,15 +767,35 @@ local KnifeViewmodel = (function()
 		end
 	end
 
+	--------------------------------------------------------------------------------
+	-- ПОЗЫ И АНИМАЦИИ
+	--
+	-- Каналы (углы в градусах):
+	--   handPos / handRot   смещение и поворот правой кисти относительно позы покоя
+	--   offPos / offRot     то же для левой кисти
+	--   knifePos            смещение ножа в пространстве кисти (смена хвата)
+	--   knifeRot            поворот ножа относительно кисти вокруг knifePivot
+	--   knifePivot          точка вращения в пространстве ножа
+	--   knifeFly            полёт ножа в пространстве вида (подбросы)
+	--   blade / bite        шарниры бабочки: 0 = раскрыт, 180 = сложен
+	--   index / fingers / thumb             сжатие пальцев правой руки, 0..1
+	--   elbow               смещение правого локтя в пространстве вида (чтобы запястье не заламывалось)
+	--   offFingers / offThumb               сжатие пальцев левой руки, 0..1
+	--
+	-- Ключ: { время, значение, сглаживание отрезка, ведущего к этому ключу }
+	--------------------------------------------------------------------------------
+
 	local NEUTRAL = {
 		handPos = ZERO, handRot = ZERO,
 		offPos = ZERO, offRot = ZERO,
 		knifePos = ZERO, knifeRot = ZERO, knifePivot = ZERO, knifeFly = ZERO,
 		blade = 0, bite = 0,
 		index = 1, fingers = 1, thumb = 1,
+		elbow = ZERO,
 		offFingers = 0.55, offThumb = 0.35,
 	}
 
+	-- Каналы-углы: при прерывании сводятся к кратчайшему эквиваленту.
 	local ANGULAR = { handRot = true, offRot = true, knifeRot = true, blade = true, bite = true }
 
 	local KNIVES = {}
@@ -604,35 +810,42 @@ local KnifeViewmodel = (function()
 		inspect = {
 			duration = 4,
 			tracks = {
+				knifePos = {
+					{ 0, ZERO }, { 0.3, V3(-0.075, 0, 0), "InOut" }, { 1.8, V3(-0.075, 0, 0) }, { 1.98, V3(-0.03, 0, 0), "InOut" }, { 2.8, V3(-0.03, 0, 0) }, { 2.95, ZERO, "InOut" }, { 4, ZERO },
+				},
+				elbow = {
+					{ 0, ZERO }, { 0.35, V3(0.8, 0.5, -1.75), "InOut" }, { 3.45, V3(0.8, 0.5, -1.75) }, { 4, ZERO, "InOut" },
+				},
 				handPos = {
 					{ 0, ZERO },
 					{ 0.35, V3(-0.3, 0.12, -0.2), "InOut" },
 					{ 0.75, V3(-0.36, 0.06, -0.2), "InOut" },
 					{ 1.15, V3(-0.26, 0.14, -0.2), "InOut" },
 					{ 1.55, V3(-0.36, 0.08, -0.22), "InOut" },
-					{ 1.95, V3(-0.32, -0.06, -0.24), "InOut" },
+					{ 1.95, V3(-0.32, -0.06, -0.24), "InOut" }, -- замах перед подбросом
 					{ 2.1, V3(-0.32, 0.14, -0.24), "Out" },
 					{ 2.6, V3(-0.32, 0.04, -0.24), "InOut" },
 					{ 2.8, V3(-0.32, 0.08, -0.24), "Out" },
-					{ 2.92, V3(-0.32, -0.04, -0.22), "Out" },
+					{ 2.92, V3(-0.32, -0.04, -0.22), "Out" }, -- гашение удара при ловле
 					{ 3.2, V3(-0.28, 0.1, -0.2), "InOut" },
 					{ 3.6, V3(-0.24, 0.08, -0.16), "InOut" },
 					{ 4, ZERO, "InOut" },
 				},
 				handRot = {
 					{ 0, ZERO },
-					{ 0.35, V3(26, 34, -10), "InOut" },
-					{ 0.75, V3(14, 44, 8), "InOut" },
-					{ 1.15, V3(32, 26, -14), "InOut" },
-					{ 1.55, V3(10, 46, 10), "InOut" },
-					{ 1.95, V3(16, 38, -4), "InOut" },
-					{ 2.1, V3(38, 36, -8), "Out" },
-					{ 2.8, V3(26, 36, -10), "InOut" },
-					{ 2.92, V3(16, 36, -8), "Out" },
-					{ 3.2, V3(28, 36, -10), "InOut" },
-					{ 3.6, V3(22, 30, 0), "InOut" },
+					{ 0.35, V3(26, 14, -10), "InOut" },
+					{ 0.75, V3(18, 20, 2), "InOut" },
+					{ 1.15, V3(32, 10, -12), "InOut" },
+					{ 1.55, V3(16, 20, 4), "InOut" },
+					{ 1.95, V3(18, 16, -4), "InOut" },
+					{ 2.1, V3(36, 14, -8), "Out" },
+					{ 2.8, V3(26, 14, -10), "InOut" },
+					{ 2.92, V3(18, 14, -8), "Out" },
+					{ 3.2, V3(28, 16, -10), "InOut" },
+					{ 3.6, V3(24, 12, -4), "InOut" },
 					{ 4, ZERO, "InOut" },
 				},
+				-- Фазы: сложить, раскрыть, полусложение, сложить, раскрыть в воздухе
 				blade = {
 					{ 0, 0 }, { 0.32, 0 },
 					{ 0.72, 180, "InOut" },
@@ -657,40 +870,40 @@ local KnifeViewmodel = (function()
 				knifePivot = {
 					{ 0, V3(0, 0.3, 0) },
 					{ 2.95, V3(0, 0.3, 0) },
-					{ 3, V3(0, 0.15, -0.05), "Step" },
-					{ 4, V3(0, 0.15, -0.05) },
+					{ 3, ZERO, "Step" },
+					{ 4, ZERO },
 				},
 				knifeRot = {
 					{ 0, ZERO },
 					{ 2.06, ZERO },
-					{ 2.8, V3(-720, 0, 0), "Linear" },
+					{ 2.8, V3(-720, 0, 0), "Linear" }, -- два оборота в полёте
 					{ 3.02, V3(-720, 0, 0) },
-					{ 3.55, V3(-1080, 0, 0), "InOut" },
-					{ 4, V3(-1080, 0, 0) },
+					{ 3.55, V3(-720, 360, 0), "InOut" }, -- прокрутка рукояти в пальцах вокруг своей оси
+					{ 4, V3(-720, 360, 0) },
 				},
 				knifeFly = {
 					{ 0, ZERO },
 					{ 2.06, ZERO },
-					{ 2.43, V3(0, 0.52, 0), "Rise" },
+					{ 2.43, V3(0, 0.36, 0), "Rise" },
 					{ 2.8, ZERO, "Fall" },
 					{ 4, ZERO },
 				},
 				index = {
-					{ 0, 1 }, { 0.3, 0.55, "Out" }, { 1.12, 0.6 }, { 1.4, 0.5 }, { 1.9, 1, "InOut" },
-					{ 2.08, 0.05, "Out" }, { 2.68, 0.05 }, { 2.82, 1, "Out" },
-					{ 3, 0.85 }, { 3.5, 0.85 }, { 3.65, 1, "Out" }, { 4, 1 },
+					{ 0, 1 }, { 0.24, 0, "Out" }, { 0.36, 0 }, { 0.56, 0.3, "InOut" }, { 0.8, 0.3 }, { 0.94, 0, "InOut" }, -- пропускает рукоять
+					{ 1.46, 0 }, { 1.62, 0.3, "InOut" }, { 1.84, 0.35 }, { 1.98, 1, "InOut" },
+					{ 2.08, 0, "Out" }, { 2.6, 0.12, "InOut" }, { 2.7, 0.12 }, { 2.82, 1, "Out" },
+					{ 3, 0.8 }, { 3.5, 0.8 }, { 3.65, 1, "Out" }, { 4, 1 },
 				},
 				fingers = {
-					{ 0, 1 }, { 0.26, 0.12, "Out" }, { 0.7, 0.3, "InOut" }, { 0.85, 0.1, "InOut" },
-					{ 1.15, 0.55, "InOut" }, { 1.3, 0.1, "InOut" }, { 1.75, 0.15 }, { 1.92, 1, "InOut" },
-					{ 2.08, 0, "Out" }, { 2.68, 0.05 }, { 2.84, 1, "Out" },
-					{ 3, 0.1, "Out" }, { 3.48, 0.1 }, { 3.65, 1, "Out" }, { 4, 1 },
+					{ 0, 1 }, { 0.22, -0.2, "Out" }, { 0.34, -0.2 }, { 0.58, 0.32, "InOut" }, { 0.78, 0.32 }, { 0.93, -0.2, "InOut" },
+					{ 1.44, -0.2 }, { 1.64, 0.32, "InOut" }, { 1.84, 0.4 }, { 1.98, 1, "InOut" },
+					{ 2.08, -0.2, "Out" }, { 2.6, 0.1, "InOut" }, { 2.7, 0.1 }, { 2.84, 1, "Out" },
+					{ 3, 0.75, "Out" }, { 3.48, 0.75 }, { 3.65, 1, "Out" }, { 4, 1 },
 				},
 				thumb = {
-					{ 0, 1 }, { 0.3, 0.3, "Out" }, { 0.75, 0.75, "InOut" }, { 0.9, 0.2, "InOut" },
-					{ 1.15, 0.8, "InOut" }, { 1.35, 0.2, "InOut" }, { 1.9, 1, "InOut" },
+					{ 0, 1 }, { 0.3, 0.85, "Out" }, { 1.9, 1, "InOut" },
 					{ 2.08, 0, "Out" }, { 2.7, 0 }, { 2.84, 1, "Out" },
-					{ 3, 0.1, "Out" }, { 3.5, 0.1 }, { 3.66, 1, "Out" }, { 4, 1 },
+					{ 3, 0.8, "Out" }, { 3.5, 0.8 }, { 3.66, 1, "Out" }, { 4, 1 },
 				},
 				offPos = {
 					{ 0, ZERO }, { 0.4, V3(-0.06, -0.12, 0.05), "InOut" }, { 3.5, V3(-0.06, -0.12, 0.05) }, { 4, ZERO, "InOut" },
@@ -700,7 +913,7 @@ local KnifeViewmodel = (function()
 		},
 
 		slashes = {
-			{
+			{ -- прямой: справа налево
 				duration = 0.46, trail = { 0.09, 0.27 },
 				tracks = {
 					handPos = { { 0, ZERO }, { 0.1, V3(0.3, 0.26, 0.12), "Out" }, { 0.25, V3(-0.92, 0.02, -0.3), "InOut" }, { 0.3, V3(-0.98, -0.06, -0.2), "Out" }, { 0.46, ZERO, "InOut" } },
@@ -708,7 +921,7 @@ local KnifeViewmodel = (function()
 					offPos = { { 0, ZERO }, { 0.22, V3(-0.12, -0.16, 0.12), "Out" }, { 0.46, ZERO, "InOut" } },
 				},
 			},
-			{
+			{ -- обратный: слева направо
 				duration = 0.48, trail = { 0.12, 0.3 },
 				tracks = {
 					handPos = { { 0, ZERO }, { 0.13, V3(-0.95, 0.2, -0.05), "Out" }, { 0.28, V3(0.24, 0.1, -0.35), "InOut" }, { 0.33, V3(0.34, 0.06, -0.24), "Out" }, { 0.48, ZERO, "InOut" } },
@@ -720,15 +933,18 @@ local KnifeViewmodel = (function()
 	}
 
 	KNIVES.Karambit = {
-		restPos = V3(0.62, -0.34, -1.5),
+		restPos = V3(0.66, -0.24, -1.54),
 		restRot = V3(20, 52, -76),
-		offRestPos = V3(-0.66, -0.76, -1.35),
+		offRestPos = V3(-0.92, -0.9, -1.3),
 		offRestRot = V3(18, -30, -24),
-		gripPos = V3(0, 0.15, -0.16),
+		gripPos = V3(0, 0.15, -0.16), -- кольцо надето на указательный палец
 
 		inspect = {
 			duration = 4,
 			tracks = {
+				elbow = {
+					{ 0, ZERO }, { 0.35, V3(0.8, 0.5, -1.75), "InOut" }, { 3.55, V3(0.8, 0.5, -1.75) }, { 4, ZERO, "InOut" },
+				},
 				handPos = {
 					{ 0, ZERO },
 					{ 0.35, V3(-0.36, 0.2, -0.3), "InOut" },
@@ -743,35 +959,39 @@ local KnifeViewmodel = (function()
 				},
 				handRot = {
 					{ 0, ZERO },
-					{ 0.35, V3(-16, 14, 54), "InOut" },
-					{ 0.85, V3(-10, 18, 46), "InOut" },
-					{ 1.3, V3(-18, 10, 62), "InOut" },
-					{ 2.1, V3(-10, 20, 48), "InOut" },
-					{ 2.6, V3(-22, 4, 70), "InOut" },
-					{ 2.95, V3(-20, 22, 78), "InOut" },
-					{ 3.2, V3(-14, 14, 52), "InOut" },
-					{ 3.55, V3(-12, 14, 46), "InOut" },
+					{ 0.35, V3(-16, 2, 54), "InOut" },
+					{ 0.85, V3(-10, 6, 46), "InOut" },
+					{ 1.3, V3(-18, -2, 62), "InOut" },
+					{ 2.1, V3(-10, 8, 48), "InOut" },
+					{ 2.6, V3(-22, -8, 70), "InOut" },
+					{ 2.95, V3(-20, 10, 78), "InOut" },
+					{ 3.2, V3(-14, 2, 52), "InOut" },
+					{ 3.55, V3(-12, 2, 46), "InOut" },
 					{ 4, ZERO, "InOut" },
 				},
 				knifeRot = {
 					{ 0, ZERO },
-					{ 0.3, V3(-28, 0, 0), "InOut" },
-					{ 1.25, V3(1080, 0, 0), "InOut" },
+					{ 0.3, V3(-28, 0, 0), "InOut" }, -- замах
+					{ 1.25, V3(1080, 0, 0), "InOut" }, -- три оборота вперёд
 					{ 1.35, V3(1096, 0, 0), "Out" },
-					{ 2.12, V3(360, 0, 0), "InOut" },
+					{ 2.12, V3(360, 0, 0), "InOut" }, -- два оборота назад
 					{ 2.2, V3(360, 0, 0) },
-					{ 2.58, V3(900, 0, 0), "Linear" },
+					{ 2.58, V3(900, 0, 0), "Linear" }, -- подброс и переход в обратный хват
 					{ 2.98, V3(900, 0, 0) },
-					{ 3.3, V3(1440, 0, 0), "Linear" },
-					{ 3.62, V3(1800, 0, 0), "Out" },
+					{ 3.3, V3(1440, 0, 0), "Linear" }, -- возврат на палец
+					{ 3.62, V3(1800, 0, 0), "Out" }, -- докрутка
 					{ 4, V3(1800, 0, 0) },
 				},
 				knifePos = {
 					{ 0, ZERO },
-					{ 2.2, ZERO },
-					{ 2.58, V3(0, -0.43, 0.3), "InOut" },
-					{ 2.98, V3(0, -0.43, 0.3) },
-					{ 3.3, ZERO, "InOut" },
+					{ 0.24, V3(-0.07, 0, 0), "InOut" }, -- отводим от ладони, чтобы клинок не резал запястье
+					{ 2.2, V3(-0.07, 0, 0) },
+					{ 2.58, V3(0, -0.43, 0.3), "InOut" }, -- кольцо у мизинца, клинок вверх
+					{ 2.94, V3(0, -0.43, 0.3) },
+					{ 3.02, V3(-0.07, -0.41, 0.28), "Out" },
+					{ 3.3, V3(-0.07, 0, 0), "InOut" },
+					{ 3.55, V3(-0.07, 0, 0) },
+					{ 3.68, ZERO, "InOut" },
 					{ 4, ZERO },
 				},
 				knifeFly = {
@@ -805,7 +1025,7 @@ local KnifeViewmodel = (function()
 		},
 
 		slashes = {
-			{
+			{ -- прямой: цепляющий рез справа налево
 				duration = 0.42, trail = { 0.08, 0.25 },
 				tracks = {
 					handPos = { { 0, ZERO }, { 0.09, V3(0.36, 0.24, 0.1), "Out" }, { 0.23, V3(-0.78, 0.1, -0.35), "InOut" }, { 0.28, V3(-0.86, 0.02, -0.25), "Out" }, { 0.42, ZERO, "InOut" } },
@@ -813,7 +1033,7 @@ local KnifeViewmodel = (function()
 					offPos = { { 0, ZERO }, { 0.2, V3(-0.12, -0.16, 0.12), "Out" }, { 0.42, ZERO, "InOut" } },
 				},
 			},
-			{
+			{ -- обратный: диагональ снизу слева вверх направо
 				duration = 0.44, trail = { 0.11, 0.28 },
 				tracks = {
 					handPos = { { 0, ZERO }, { 0.12, V3(-0.66, -0.06, 0), "Out" }, { 0.26, V3(0.16, 0.42, -0.4), "InOut" }, { 0.31, V3(0.26, 0.44, -0.28), "Out" }, { 0.44, ZERO, "InOut" } },
@@ -834,42 +1054,50 @@ local KnifeViewmodel = (function()
 		inspect = {
 			duration = 4.8,
 			tracks = {
+				knifePos = {
+					{ 0, ZERO }, { 0.55, ZERO }, { 0.66, V3(-0.09, 0, 0), "Out" }, { 1.24, V3(-0.09, 0, 0) }, { 1.38, ZERO, "InOut" },
+					{ 2.12, ZERO }, { 2.23, V3(-0.09, 0, 0), "Out" }, { 2.74, V3(-0.09, 0, 0) }, { 2.88, ZERO, "InOut" }, { 4.8, ZERO },
+				},
+				elbow = {
+					{ 0, ZERO }, { 0.38, V3(0.8, 0.5, -1.75), "InOut" }, { 4.35, V3(0.8, 0.5, -1.75) }, { 4.8, ZERO, "InOut" },
+				},
 				handPos = {
 					{ 0, ZERO },
 					{ 0.38, V3(-0.36, 0.06, -0.35), "InOut" },
-					{ 0.55, V3(-0.36, -0.1, -0.35), "InOut" },
+					{ 0.55, V3(-0.36, -0.1, -0.35), "InOut" }, -- замах
 					{ 0.68, V3(-0.36, 0.12, -0.35), "Out" },
 					{ 1.25, V3(-0.36, 0.04, -0.35), "InOut" },
-					{ 1.42, V3(-0.36, -0.08, -0.33), "Out" },
+					{ 1.42, V3(-0.36, -0.08, -0.33), "Out" }, -- поймал за клинок
 					{ 1.95, V3(-0.38, 0.06, -0.32), "InOut" },
 					{ 2.12, V3(-0.36, -0.1, -0.35), "InOut" },
 					{ 2.24, V3(-0.36, 0.12, -0.35), "Out" },
 					{ 2.75, V3(-0.36, 0.02, -0.35), "InOut" },
-					{ 2.9, V3(-0.36, -0.1, -0.33), "Out" },
-					{ 3.3, V3(-0.42, 0.06, -0.2), "InOut" },
-					{ 3.65, V3(-0.44, 0.08, -0.2), "InOut" },
-					{ 4.0, V3(-0.62, 0.06, -0.24), "InOut" },
-					{ 4.35, V3(-0.6, 0.08, -0.24), "InOut" },
+					{ 2.9, V3(-0.36, -0.1, -0.33), "Out" }, -- поймал за рукоять
+					{ 3.3, V3(-0.4, 0.06, -0.2), "InOut" }, -- первая сторона
+					{ 3.6, V3(-0.41, 0.08, -0.2), "InOut" },
+					{ 4.0, V3(-0.4, 0.05, -0.2), "InOut" }, -- вторая сторона
+					{ 4.35, V3(-0.39, 0.07, -0.2), "InOut" },
 					{ 4.8, ZERO, "InOut" },
 				},
 				handRot = {
 					{ 0, ZERO },
-					{ 0.38, V3(28, 34, -12), "InOut" },
-					{ 0.55, V3(14, 34, -10), "InOut" },
-					{ 0.68, V3(38, 34, -14), "Out" },
-					{ 1.25, V3(28, 34, -12), "InOut" },
-					{ 1.42, V3(18, 34, -8), "Out" },
-					{ 1.95, V3(30, 20, 10), "InOut" },
-					{ 2.12, V3(16, 34, -10), "InOut" },
-					{ 2.24, V3(38, 34, -14), "Out" },
-					{ 2.75, V3(28, 34, -12), "InOut" },
-					{ 2.9, V3(16, 34, -8), "Out" },
-					{ 3.3, V3(26, 48, 14), "InOut" },
-					{ 3.65, V3(28, 40, 20), "InOut" },
-					{ 4.0, V3(24, -100, -22), "InOut" },
-					{ 4.35, V3(26, -90, -28), "InOut" },
+					{ 0.38, V3(28, 16, -12), "InOut" },
+					{ 0.55, V3(16, 16, -10), "InOut" },
+					{ 0.68, V3(36, 16, -14), "Out" },
+					{ 1.25, V3(28, 16, -12), "InOut" },
+					{ 1.42, V3(20, 16, -8), "Out" },
+					{ 1.95, V3(30, 10, 4), "InOut" },
+					{ 2.12, V3(18, 16, -10), "InOut" },
+					{ 2.24, V3(36, 16, -14), "Out" },
+					{ 2.75, V3(28, 16, -12), "InOut" },
+					{ 2.9, V3(18, 16, -8), "Out" },
+					{ 3.3, V3(26, 24, 8), "InOut" },
+					{ 3.6, V3(28, 20, 12), "InOut" },
+					{ 4.0, V3(30, 16, -6), "InOut" },
+					{ 4.35, V3(28, 20, -10), "InOut" },
 					{ 4.8, ZERO, "InOut" },
 				},
+				-- Нечётное число полуоборотов вокруг этой точки приводит в ладонь клинок
 				knifePivot = { { 0, V3(0, 0.32, 0) }, { 4.8, V3(0, 0.32, 0) } },
 				knifeRot = {
 					{ 0, ZERO },
@@ -877,29 +1105,36 @@ local KnifeViewmodel = (function()
 					{ 1.34, V3(-540, 0, 0), "Linear" },
 					{ 2.2, V3(-540, 0, 0) },
 					{ 2.84, V3(-1080, 0, 0), "Linear" },
-					{ 4.8, V3(-1080, 0, 0) },
+					{ 3.6, V3(-1080, 0, 0) },
+					{ 3.9, V3(-1080, 180, 0), "InOut" }, -- перекат рукояти в пальцах: вторая сторона
+					{ 4.3, V3(-1080, 180, 0) },
+					{ 4.6, V3(-1080, 360, 0), "InOut" },
+					{ 4.8, V3(-1080, 360, 0) },
 				},
 				knifeFly = {
 					{ 0, ZERO },
 					{ 0.64, ZERO },
-					{ 0.99, V3(0, 0.62, 0), "Rise" },
+					{ 0.99, V3(0, 0.52, 0), "Rise" },
 					{ 1.34, ZERO, "Fall" },
 					{ 2.2, ZERO },
-					{ 2.52, V3(0, 0.56, 0), "Rise" },
+					{ 2.52, V3(0, 0.46, 0), "Rise" },
 					{ 2.84, ZERO, "Fall" },
 					{ 4.8, ZERO },
 				},
 				index = {
 					{ 0, 1 }, { 0.58, 1 }, { 0.68, 0.05, "Out" }, { 1.22, 0.1 }, { 1.37, 0.94, "Out" },
-					{ 2.14, 0.94 }, { 2.24, 0.05, "Out" }, { 2.72, 0.1 }, { 2.87, 1, "Out" }, { 4.8, 1 },
+					{ 2.14, 0.94 }, { 2.24, 0.05, "Out" }, { 2.72, 0.1 }, { 2.87, 1, "Out" }, { 3.55, 1 },
+					{ 3.68, 0.8, "InOut" }, { 3.84, 0.8 }, { 3.96, 1, "InOut" }, { 4.26, 1 }, { 4.38, 0.8, "InOut" }, { 4.52, 0.8 }, { 4.66, 1, "InOut" }, { 4.8, 1 },
 				},
 				fingers = {
 					{ 0, 1 }, { 0.58, 1 }, { 0.7, 0, "Out" }, { 1.24, 0.05 }, { 1.39, 0.9, "Out" },
-					{ 2.14, 0.9 }, { 2.26, 0, "Out" }, { 2.74, 0.05 }, { 2.89, 1, "Out" }, { 4.8, 1 },
+					{ 2.14, 0.9 }, { 2.26, 0, "Out" }, { 2.74, 0.05 }, { 2.89, 1, "Out" }, { 3.55, 1 },
+					{ 3.68, 0.75, "InOut" }, { 3.84, 0.75 }, { 3.96, 1, "InOut" }, { 4.26, 1 }, { 4.38, 0.75, "InOut" }, { 4.52, 0.75 }, { 4.66, 1, "InOut" }, { 4.8, 1 },
 				},
 				thumb = {
 					{ 0, 1 }, { 0.58, 1 }, { 0.68, 0, "Out" }, { 1.24, 0 }, { 1.39, 0.9, "Out" },
-					{ 2.14, 0.9 }, { 2.24, 0, "Out" }, { 2.74, 0 }, { 2.89, 1, "Out" }, { 4.8, 1 },
+					{ 2.14, 0.9 }, { 2.24, 0, "Out" }, { 2.74, 0 }, { 2.89, 1, "Out" }, { 3.55, 1 },
+					{ 3.68, 0.75, "InOut" }, { 3.84, 0.75 }, { 3.96, 1, "InOut" }, { 4.26, 1 }, { 4.38, 0.75, "InOut" }, { 4.52, 0.75 }, { 4.66, 1, "InOut" }, { 4.8, 1 },
 				},
 				offPos = {
 					{ 0, ZERO }, { 0.45, V3(-0.06, -0.14, 0.05), "InOut" }, { 4.3, V3(-0.06, -0.14, 0.05) }, { 4.8, ZERO, "InOut" },
@@ -909,7 +1144,7 @@ local KnifeViewmodel = (function()
 		},
 
 		slashes = {
-			{
+			{ -- прямой: тяжёлый рубящий сверху справа
 				duration = 0.54, trail = { 0.12, 0.32 },
 				tracks = {
 					handPos = { { 0, ZERO }, { 0.13, V3(0.24, 0.42, 0.14), "Out" }, { 0.3, V3(-0.86, -0.06, -0.3), "InOut" }, { 0.36, V3(-0.92, -0.16, -0.18), "Out" }, { 0.54, ZERO, "InOut" } },
@@ -917,7 +1152,7 @@ local KnifeViewmodel = (function()
 					offPos = { { 0, ZERO }, { 0.26, V3(-0.12, -0.18, 0.14), "Out" }, { 0.54, ZERO, "InOut" } },
 				},
 			},
-			{
+			{ -- обратный: горизонтальный слева направо
 				duration = 0.54, trail = { 0.15, 0.34 },
 				tracks = {
 					handPos = { { 0, ZERO }, { 0.16, V3(-0.96, 0.2, -0.02), "Out" }, { 0.32, V3(0.22, 0.14, -0.35), "InOut" }, { 0.38, V3(0.34, 0.1, -0.22), "Out" }, { 0.54, ZERO, "InOut" } },
@@ -967,24 +1202,32 @@ local KnifeViewmodel = (function()
 		return V3(wrapDegrees(value.X), wrapDegrees(value.Y), wrapDegrees(value.Z))
 	end
 
+	--------------------------------------------------------------------------------
+	-- СОСТОЯНИЕ
+	--------------------------------------------------------------------------------
+
 	local currentKnife = DEFAULT_KNIFE
 	local skinColor = DEFAULT_SKIN
-	local state = nil
+	local state = nil -- таблица появляется в Create и исчезает в Destroy
 
 	local function applySkin(rig)
+		local color = skinColor:Lerp(NEON_MUTE_COLOR, NEON_MUTE)
 		for _, part in ipairs(rig.neon) do
-			part.Color = skinColor
+			part.Color = color
 		end
 		if rig.trail then
-			rig.trail.Color = ColorSequence.new(skinColor:Lerp(Color3.new(1, 1, 1), 0.35), skinColor)
+			for _, wedge in ipairs(rig.trail.wedges) do
+				wedge.Color = color
+			end
 		end
 	end
 
 	local function setTrail(enabled)
 		local trail = state.knife.rig.trail
-		if trail and trail.Enabled ~= enabled then
-			trail.Enabled = enabled
+		if enabled and not trail.enabled then
+			table.clear(trail.samples) -- новый удар: не соединяем его со старым следом
 		end
+		trail.enabled = enabled
 	end
 
 	local function getKnife(name)
@@ -1000,6 +1243,7 @@ local KnifeViewmodel = (function()
 		return knife
 	end
 
+	-- Общие массивы для расстановки: руки + активный нож.
 	local function rebuildBatch()
 		local parts, joints, offsets = {}, {}, {}
 		for _, rig in ipairs({ state.hands, state.knife.rig }) do
@@ -1012,7 +1256,6 @@ local KnifeViewmodel = (function()
 		state.parts = parts
 		state.joints = joints
 		state.offsets = offsets
-		state.cframes = table.create(#parts, IDENTITY)
 	end
 
 	local function resetAction()
@@ -1025,6 +1268,7 @@ local KnifeViewmodel = (function()
 	end
 
 	local function startAction(kind, animation)
+		-- Запоминаем текущую позу, чтобы новое действие началось без рывка.
 		local from = {}
 		for channel, value in pairs(state.pose) do
 			from[channel] = if ANGULAR[channel] then wrapAngular(value) else value
@@ -1068,7 +1312,9 @@ local KnifeViewmodel = (function()
 		return pose
 	end
 
-	local function updateMotion(dt, moveSpeed, mouseDelta)
+	-- Инерция мыши, шаг, дыхание, доставание ножа: общий сдвиг обеих рук.
+	local function updateMotion(dt, moveSpeed, mouseDelta, airborne)
+		-- Приводим пиксели за кадр к 60 FPS, чтобы инерция не зависела от частоты кадров.
 		local frameScale = 1 / (dt * 60)
 		local mouseX = clamp(mouseDelta.X * frameScale, -SWAY_LIMIT, SWAY_LIMIT)
 		local mouseY = clamp(mouseDelta.Y * frameScale, -SWAY_LIMIT, SWAY_LIMIT)
@@ -1077,10 +1323,16 @@ local KnifeViewmodel = (function()
 		local sway = state.sway
 
 		state.speed = lerpValue(state.speed, math.max(moveSpeed, 0), 1 - math.exp(-9 * dt))
-		local weight = clamp(state.speed / WALK_SPEED, 0, 1.5)
+		-- В воздухе шага нет. Касание земли при баннихопе длится 1-2 кадра,
+		-- поэтому шаг возвращаем только после GROUND_DELAY непрерывно на земле.
+		state.groundTime = if airborne then 0 else state.groundTime + dt
+		local stepTarget = if state.groundTime >= GROUND_DELAY then 1 else 0
+		state.stepWeight = lerpValue(state.stepWeight, stepTarget, 1 - math.exp(-10 * dt))
+		local weight = clamp(state.speed / WALK_SPEED, 0, 1.5) * state.stepWeight
 		state.stride = (state.stride + dt * (4 + 6 * weight) * math.min(weight * 4, 1)) % (math.pi * 2)
 		state.clock += dt
 
+		-- Во время осмотра качаем слабее, чтобы трюк читался.
 		local damping = if state.actionKind == "Inspect" then 0.4 else 1
 		state.bobScale = lerpValue(state.bobScale, damping, 1 - math.exp(-7 * dt))
 		local bob = weight * state.bobScale
@@ -1103,6 +1355,7 @@ local KnifeViewmodel = (function()
 		local equip = CF(0.12 * hidden, -1.15 * hidden, 0.15 * hidden)
 			* CFrame.fromOrientation(rad(-35 * hidden), rad(-20 * hidden), 0)
 
+		-- Вращение вокруг точки перед камерой, а не вокруг самой камеры.
 		local pivot = CF(0, -0.4, -1.3)
 		return CF(position) * pivot * rotation * pivot:Inverse() * equip
 	end
@@ -1114,15 +1367,44 @@ local KnifeViewmodel = (function()
 	local rightCurls = { 1, 1, 1, 1 }
 	local leftCurls = { 1, 1, 1, 1 }
 
-	function KnifeViewmodel.Create(camera)
+	--------------------------------------------------------------------------------
+	-- API
+	--------------------------------------------------------------------------------
+
+	function KnifeViewmodel.Create()
 		KnifeViewmodel.Destroy()
+
+		local gui = Instance.new("ScreenGui")
+		gui.Name = GUI_NAME
+		gui.ResetOnSpawn = false
+		gui.IgnoreGuiInset = true
+		gui.DisplayOrder = -100 -- под меню и остальным интерфейсом
+
+		local viewport = Instance.new("ViewportFrame")
+		viewport.Name = "View"
+		viewport.Size = UDim2.fromScale(1, 1)
+		viewport.BackgroundTransparency = 1
+		viewport.BorderSizePixel = 0
+		viewport.Active = false
+		viewport.Ambient = VIEW_AMBIENT
+		viewport.LightColor = VIEW_LIGHT
+		viewport.LightDirection = VIEW_LIGHT_DIRECTION
+
+		-- Неподвижная камера: смотрит вдоль -Z из начала координат
+		local viewCamera = Instance.new("Camera")
+		viewCamera.CFrame = IDENTITY
+		viewCamera.FieldOfView = 70
+		viewCamera.Parent = viewport
+		viewport.CurrentCamera = viewCamera
+		viewport.Parent = gui
 
 		local model = Instance.new("Model")
 		model.Name = "KnifeViewmodel"
 
 		local hands = newRig("Hands")
 		state = {
-			camera = camera,
+			gui = gui,
+			viewCamera = viewCamera,
 			model = model,
 			hands = hands,
 			right = buildHand(hands, false),
@@ -1133,6 +1415,8 @@ local KnifeViewmodel = (function()
 			swayVelocity = ZERO,
 			speed = 0,
 			stride = 0,
+			groundTime = 1,
+			stepWeight = 1,
 			clock = 0,
 			bobScale = 1,
 			equip = 0,
@@ -1142,8 +1426,10 @@ local KnifeViewmodel = (function()
 
 		KnifeViewmodel.SetKnife(currentKnife)
 
-		model.Parent = Workspace
-		KnifeViewmodel.Update(1 / 60, if camera then camera.CFrame else IDENTITY, 0, Vector2.zero)
+		-- Сразу расставляем детали, чтобы они не мелькнули в (0, 0, 0).
+		model.Parent = viewport
+		KnifeViewmodel.Update(1 / 60, IDENTITY, 0, Vector2.zero)
+		gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
 	end
 
 	function KnifeViewmodel.Destroy()
@@ -1153,7 +1439,7 @@ local KnifeViewmodel = (function()
 		for _, knife in pairs(state.knives) do
 			knife.rig.model:Destroy()
 		end
-		state.model:Destroy()
+		state.gui:Destroy()
 		state = nil
 	end
 
@@ -1164,7 +1450,7 @@ local KnifeViewmodel = (function()
 		end
 		currentKnife = name
 		if not state then
-			return
+			return -- применится при Create
 		end
 
 		local knife = getKnife(name)
@@ -1172,7 +1458,7 @@ local KnifeViewmodel = (function()
 			return
 		end
 		if state.knife then
-			setTrail(false)
+			clearTrail(state.knife.rig.trail)
 			state.knife.rig.model.Parent = nil
 		end
 
@@ -1180,7 +1466,7 @@ local KnifeViewmodel = (function()
 		resetAction()
 		samplePose(nil, 0, state.pose)
 		state.equip = 0
-		rebuildBatch()
+		rebuildBatch() -- в мир нож попадёт в ближайшем Update, уже на своём месте
 	end
 
 	function KnifeViewmodel.SetSkinColor(color)
@@ -1212,31 +1498,43 @@ local KnifeViewmodel = (function()
 		startAction("Slash", slashes[state.slashIndex])
 	end
 
-	function KnifeViewmodel.Update(dt, cameraCFrame, moveSpeed, mouseDelta)
+	function KnifeViewmodel.SetView(fieldOfView, visible)
+		if not state then
+			return
+		end
+		state.viewCamera.FieldOfView = fieldOfView
+		state.gui.Enabled = visible
+	end
+
+	-- viewOffset: сдвиг рук относительно камеры, а не положение камеры в мире
+	function KnifeViewmodel.Update(dt, viewOffset, moveSpeed, mouseDelta, airborne)
 		if not state then
 			return
 		end
 		dt = clamp(dt or 1 / 60, 1 / 1000, 0.1)
-		cameraCFrame = cameraCFrame or (state.camera and state.camera.CFrame) or IDENTITY
 
 		local pose = updateAction(dt)
-		local motion = updateMotion(dt, moveSpeed or 0, mouseDelta or Vector2.zero)
-		local root = cameraCFrame * motion
+		local motion = updateMotion(dt, moveSpeed or 0, mouseDelta or Vector2.zero, airborne == true)
+		local root = (viewOffset or IDENTITY) * motion
 		local config = state.knife.config
 
+		-- Кисти
 		local rightHand = CF(config.restPos + pose.handPos) * toOrientation(config.restRot + pose.handRot)
 		local leftHand = CF(config.offRestPos + pose.offPos) * toOrientation(config.offRestRot + pose.offRot)
 
+		-- Пальцы закрываются волной от среднего к мизинцу
 		rightCurls[1] = pose.index
 		leftCurls[1] = clamp(pose.offFingers - 0.08, 0, 1)
 		for i = 2, 4 do
 			local lag = (i - 2) * 0.07
-			rightCurls[i] = clamp(pose.fingers + sin(pose.fingers * math.pi) * lag, 0, 1)
+			-- Ниже 0 пальцы выпрямляются полностью и пропускают рукоять
+			rightCurls[i] = clamp(pose.fingers + math.max(sin(pose.fingers * math.pi), 0) * lag, -0.3, 1)
 			leftCurls[i] = clamp(pose.offFingers + lag, 0, 1)
 		end
-		solveHand(state.right, root, rightHand, rightCurls, pose.thumb, RIGHT_ELBOW)
+		solveHand(state.right, root, rightHand, rightCurls, pose.thumb, RIGHT_ELBOW + pose.elbow)
 		solveHand(state.left, root, leftHand, leftCurls, pose.offThumb, LEFT_ELBOW)
 
+		-- Нож: полёт в пространстве вида, хват и вращение в пространстве кисти
 		local spin = CF(pose.knifePivot)
 			* CFrame.Angles(rad(pose.knifeRot.X), rad(pose.knifeRot.Y), rad(pose.knifeRot.Z))
 			* CF(-pose.knifePivot)
@@ -1250,19 +1548,23 @@ local KnifeViewmodel = (function()
 		local knifeRig = state.knife.rig
 		if knifeRig.model.Parent ~= state.model then
 			knifeRig.model.Parent = state.model
-			knifeRig.trail:Clear()
 		end
 
-		local cframes, joints, offsets = state.cframes, state.joints, state.offsets
-		for i = 1, #joints do
-			cframes[i] = joints[i].cf * offsets[i]
+		-- Пишем CFrame напрямую: для деталей во ViewportFrame это надёжно вызывает перерисовку
+		local parts, joints, offsets = state.parts, state.joints, state.offsets
+		for i, part in ipairs(parts) do
+			part.CFrame = joints[i].cf * offsets[i]
 		end
-		Workspace:BulkMoveTo(state.parts, cframes, Enum.BulkMoveMode.FireCFrameChanged)
+		updateTrail(knifeRig.trail, dt)
 	end
 
 	return KnifeViewmodel
 end)()
 
+-- ==========================================
+-- 1. ПОЛНАЯ ОЧИСТКА ПРЕДЫДУЩЕЙ ВЕРСИИ СКРИПТА
+-- ==========================================
+-- Очистка прошлого запуска хранится в _G: он общий для всех LocalScript клиента.
 if _G.SourceMoveCleanup then
     pcall(_G.SourceMoveCleanup)
 end
@@ -1278,8 +1580,13 @@ local function Cleanup()
     pcall(function()
         RunService:UnbindFromRenderStep("SmoothSourceCamera")
     end)
+    pcall(function()
+        RunService:UnbindFromRenderStep("SmoothSourceViewmodel")
+    end)
 
+    -- Руки и нож текущего запуска
     KnifeViewmodel.Destroy()
+    -- Модель, оставшаяся от запуска, о котором этот скрипт уже не знает
     for _, child in ipairs(Workspace:GetChildren()) do
         if child.Name == "KnifeViewmodel" and child:IsA("Model") then
             child:Destroy()
@@ -1297,7 +1604,7 @@ local function Cleanup()
 
     local pg = LocalPlayer:FindFirstChild("PlayerGui")
     if pg then
-        for _, name in ipairs({"SourceMovementMenu", "SourceMovementModern"}) do
+        for _, name in ipairs({"SourceMovementMenu", "SourceMovementModern", "KnifeViewmodelGui"}) do
             local old = pg:FindFirstChild(name)
             if old then
                 old:Destroy()
@@ -1309,6 +1616,9 @@ end
 Cleanup()
 _G.SourceMoveCleanup = Cleanup
 
+-- ==========================================
+-- 2. НАСТРОЙКИ (CONFIG)
+-- ==========================================
 local Config = {
     MenuOpen = true,
     BhopEnabled = true,
@@ -1325,7 +1635,7 @@ local Config = {
     KnifeEnabled = true,
     KnifeModel = "Butterfly",
     KnifeColor = "Голубой",
-    KnifeFovCompensation = true
+    KnifeFovCompensation = true -- держит размер рук на экране при широком FOV
 }
 
 local KNIFE_MODELS = {
@@ -1342,6 +1652,9 @@ local KNIFE_COLORS = {
     { Id = "Золотой", Color = Color3.fromRGB(255, 185, 40) }
 }
 
+-- ==========================================
+-- 3. ОБНОВЛЕННЫЙ ИНТЕРФЕЙС (MODERN DARK UI)
+-- ==========================================
 local ScreenGui = Instance.new("ScreenGui")
 ScreenGui.Name = "SourceMovementModern"
 ScreenGui.ResetOnSpawn = false
@@ -1381,7 +1694,7 @@ local Title = Instance.new("TextLabel")
 Title.Size = UDim2.new(0.7, 0, 1, 0)
 Title.Position = UDim2.new(0.05, 0, 0, 0)
 Title.BackgroundTransparency = 1
-Title.Text = "SOURCE ENGINE // unhooked"
+Title.Text = "SOURCE ENGINE"
 Title.TextColor3 = Color3.fromRGB(110, 175, 255)
 Title.Font = Enum.Font.GothamBlack
 Title.TextSize = 14
@@ -1561,6 +1874,7 @@ local function AddSlider(name, minVal, maxVal, defaultVal, step, callback)
     end))
 end
 
+-- Селектор: ряд кнопок, активна всегда одна
 local function AddSelector(name, options, defaultId, callback)
     local card = Instance.new("Frame")
     card.Size = UDim2.new(1, -4, 0, 60)
@@ -1624,6 +1938,7 @@ local function AddSelector(name, options, defaultId, callback)
     highlight(defaultId)
 end
 
+-- Выбор цвета: образцы с обводкой у активного и названием справа
 local function AddColorPicker(name, presets, defaultId, callback)
     local card = Instance.new("Frame")
     card.Size = UDim2.new(1, -4, 0, 60)
@@ -1704,12 +2019,14 @@ end
 local function SetKnifeEnabled(enabled)
     Config.KnifeEnabled = enabled
     if enabled then
-        KnifeViewmodel.Create(Camera)
+        -- Модель и цвет, выбранные при выключенном ноже, применятся здесь
+        KnifeViewmodel.Create()
     else
         KnifeViewmodel.Destroy()
     end
 end
 
+-- Наполнение меню
 AddToggle("Баннихоп", "Зажать Space для разгона", Config.BhopEnabled, function(v) Config.BhopEnabled = v end)
 AddToggle("Air Strafe", "Контроль полета через A / D", Config.StrafeEnabled, function(v) Config.StrafeEnabled = v end)
 AddToggle("Слайд (Подкат)", "Клавиша C или LeftCtrl в движении", Config.SlideEnabled, function(v) Config.SlideEnabled = v end)
@@ -1730,6 +2047,7 @@ AddColorPicker("Цвет неона", KNIFE_COLORS, Config.KnifeColor, function(
     KnifeViewmodel.SetSkinColor(preset.Color)
 end)
 
+-- Невидимая Modal-кнопка: пока меню открыто, курсор свободен и от первого лица
 local CursorUnlock = Instance.new("TextButton")
 CursorUnlock.Name = "CursorUnlock"
 CursorUnlock.Size = UDim2.new(0, 1, 0, 1)
@@ -1738,6 +2056,7 @@ CursorUnlock.Text = ""
 CursorUnlock.Modal = true
 CursorUnlock.Parent = MainFrame
 
+-- Стартовое состояние ножа
 KnifeViewmodel.SetKnife(Config.KnifeModel)
 for _, preset in ipairs(KNIFE_COLORS) do
     if preset.Id == Config.KnifeColor then
@@ -1746,6 +2065,7 @@ for _, preset in ipairs(KNIFE_COLORS) do
 end
 SetKnifeEnabled(Config.KnifeEnabled)
 
+-- Управление ножом
 table.insert(connections, UserInputService.InputBegan:Connect(function(input, gameProcessed)
     if gameProcessed or not Config.KnifeEnabled then
         return
@@ -1755,10 +2075,13 @@ table.insert(connections, UserInputService.InputBegan:Connect(function(input, ga
     elseif input.UserInputType == Enum.UserInputType.MouseButton1
         and UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter
         and not Config.MenuOpen then
+        -- MenuOpen проверяем отдельно: Modal освобождает курсор,
+        -- но MouseBehavior при этом может оставаться LockCenter
         KnifeViewmodel.Slash()
     end
 end))
 
+-- Открытие/закрытие меню на Insert
 table.insert(connections, UserInputService.InputBegan:Connect(function(input, gameProcessed)
     if not gameProcessed and input.KeyCode == Enum.KeyCode.Insert then
         Config.MenuOpen = not Config.MenuOpen
@@ -1766,6 +2089,9 @@ table.insert(connections, UserInputService.InputBegan:Connect(function(input, ga
     end
 end))
 
+-- ==========================================
+-- 4. ФИЗИКА ДВИЖЕНИЯ (BHOP + STRAFE + LINEARVELOCITY SLIDE)
+-- ==========================================
 local currentSpeed = 16
 local isSliding = false
 local slideDirection = Vector3.zero
@@ -1867,6 +2193,7 @@ table.insert(connections, RunService.Heartbeat:Connect(function(dt)
 
     if isSliding then
         if holdingSpace or not isGrounded then
+            -- Slide Jump: передаем скорость подката в баннихоп и отключаем LinearVelocity
             currentSpeed = math.min(Config.MaxSpeed, slideSpeed)
             StopSlide()
             if isGrounded and holdingSpace then
@@ -1874,6 +2201,7 @@ table.insert(connections, RunService.Heartbeat:Connect(function(dt)
                 root.AssemblyLinearVelocity = Vector3.new(slideDirection.X * currentSpeed, root.AssemblyLinearVelocity.Y, slideDirection.Z * currentSpeed)
             end
         else
+            -- Легкое подруливание в слайде
             if hum.MoveDirection.Magnitude > 0.1 then
                 local steerDir = Vector3.new(hum.MoveDirection.X, 0, hum.MoveDirection.Z).Unit
                 slideDirection = slideDirection:Lerp(steerDir, math.clamp(Config.SlideSteer * dt, 0, 1)).Unit
@@ -1919,8 +2247,13 @@ table.insert(connections, RunService.Heartbeat:Connect(function(dt)
     end
 end))
 
+-- ==========================================
+-- 5. ПЛАВНАЯ КАМЕРА + ОПУСКАНИЕ ПРИ СЛАЙДЕ + VIEWMODEL
+-- ==========================================
 local smoothRot = Camera.CFrame.Rotation
 
+-- Позы рук настроены под FOV 70. При более широком угле придвигаем их к камере,
+-- чтобы на экране они сохраняли прежний размер и место.
 local VIEWMODEL_DEPTH = 1.45
 local VIEWMODEL_TAN = math.tan(math.rad(35))
 
@@ -1931,19 +2264,32 @@ local function UpdateViewmodel(dt)
 
     local char = LocalPlayer.Character
     local root = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local airborne = hum ~= nil and hum.FloorMaterial == Enum.Material.Air
+    -- Баннихоп: на земле с зажатым Space персонаж уже прыгает, это не шаг.
+    -- В подкате ноги тоже не шагают.
+    if isSliding or (Config.BhopEnabled and UserInputService:IsKeyDown(Enum.KeyCode.Space)) then
+        airborne = true
+    end
     local horizSpeed = 0
     if root then
         local velocity = root.AssemblyLinearVelocity
         horizSpeed = Vector3.new(velocity.X, 0, velocity.Z).Magnitude
     end
 
-    local viewCFrame = Camera.CFrame
+    -- В третьем лице руки от первого лица не показываем.
+    -- Опускание камеры в подкате вычитаем: оно не должно считаться отдалением.
+    local eye = Camera.CFrame.Position - Vector3.new(0, camHeightOffset, 0)
+    local firstPerson = (eye - Camera.Focus.Position).Magnitude < 2
+
+    local viewOffset = CFrame.identity
     if Config.KnifeFovCompensation then
         local ratio = VIEWMODEL_TAN / math.tan(math.rad(Camera.FieldOfView) / 2)
-        viewCFrame = viewCFrame * CFrame.new(0, 0, VIEWMODEL_DEPTH * (1 - math.clamp(ratio, 0.5, 1)))
+        viewOffset = CFrame.new(0, 0, VIEWMODEL_DEPTH * (1 - math.clamp(ratio, 0.5, 1)))
     end
 
-    KnifeViewmodel.Update(dt, viewCFrame, horizSpeed, UserInputService:GetMouseDelta())
+    KnifeViewmodel.SetView(Camera.FieldOfView, firstPerson)
+    KnifeViewmodel.Update(dt, viewOffset, horizSpeed, UserInputService:GetMouseDelta(), airborne)
 end
 
 RunService:BindToRenderStep("SmoothSourceCamera", Enum.RenderPriority.Camera.Value + 1, function(dt)
@@ -1971,6 +2317,12 @@ RunService:BindToRenderStep("SmoothSourceCamera", Enum.RenderPriority.Camera.Val
         smoothRot = targetCFrame.Rotation
         Camera.CFrame = CFrame.new(finalPosition) * targetCFrame.Rotation
     end
+end)
 
-    UpdateViewmodel(dt)
+-- Руки обновляем последними в кадре, когда FieldOfView камеры уже окончательный.
+RunService:BindToRenderStep("SmoothSourceViewmodel", Enum.RenderPriority.Last.Value, function(dt)
+    Camera = Workspace.CurrentCamera
+    if Camera then
+        UpdateViewmodel(dt)
+    end
 end)
