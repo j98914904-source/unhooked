@@ -4,8 +4,9 @@ Universal Roblox client script featuring Source-style movement physics and proce
 
 ## Loadstring
 ```lua
-local url = "https://raw.githubusercontent."
-    .. "com/j98914904-source/unhooked/main/main.lua"
+local url = "https://cdn.jsdelivr."
+    .. "net/gh/j98914904-source/unhooked@main/main.lua"
+
 loadstring(game:HttpGet(url))()
 ```
 
@@ -21,4 +22,3 @@ loadstring(game:HttpGet(url))()
 <img width="1261" height="670" alt="Снимок экрана 2026-12-30 233521" src="https://github.com/user-attachments/assets/32a9bed6-1d76-4a73-a68b-63e35ca80d0b" />
 
 <img width="1258" height="666" alt="Снимок экрана 2026-12-30 233527" src="https://github.com/user-attachments/assets/1a4dcf48-0b8c-4ae3-9960-f6111b88929c" />
-
